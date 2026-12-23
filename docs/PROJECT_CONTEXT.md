@@ -2,7 +2,7 @@
 
 ## 定位
 
-- 本地目录：`D:\project\xiaoxiaoshuo-extension`。
+- 仓库：[yao-Hub/xiaoxiaoshuo-extension](https://github.com/yao-Hub/xiaoxiaoshuo-extension)。
 - 插件市场名称：小小小说。
 - 当前版本以 `package.json` 为准。
 - VS Code 引擎要求以 `package.json` 的 `engines.vscode` 为准。

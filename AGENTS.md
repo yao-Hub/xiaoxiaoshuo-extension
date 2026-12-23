@@ -12,7 +12,7 @@
 
 ## 项目范围
 
-- 本地目录：`D:\project\xiaoxiaoshuo-extension`
+- 仓库：[yao-Hub/xiaoxiaoshuo-extension](https://github.com/yao-Hub/xiaoxiaoshuo-extension)
 - 技术栈：VS Code Extension、Webview、JavaScript
 - 插件市场名称保留“小小小说”，扩展 ID、命令 ID 和本地存储键不得擅自修改。
 - 仓库历史 URL 可能指向 `yao-Hub/xiaoxiaoshuo`，当前远端为 `yao-Hub/xiaoxiaoshuo-extension`。
