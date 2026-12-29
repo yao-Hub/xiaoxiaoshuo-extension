@@ -733,6 +733,7 @@ class NovelReaderSidebarProvider {
       this.history,
       this.searchHistory
     );
+    this.trackRenderedReaderPage(page);
   }
 
   async addCurrentPageToBookshelf() {
@@ -1020,11 +1021,14 @@ class NovelReaderSidebarProvider {
   }
 
   trackRenderedReaderPage(page) {
-    if (!page || page.kind !== 'chapter') {
+    const isLocalChapter = page?.kind === 'local-chapter';
+    if (!page || (page.kind !== 'chapter' && !isLocalChapter)) {
       return;
     }
 
-    const pageKey = String(page.url || '');
+    const pageKey = isLocalChapter
+      ? `local:${page.localBookId}:${page.localChapterIndex}`
+      : String(page.url || '');
     const eventType =
       this.chapterPageKey && pageKey && this.chapterPageKey !== pageKey
         ? 'chapter_change'
@@ -1054,7 +1058,7 @@ class NovelReaderSidebarProvider {
     if (this.readerSession || !this.view?.visible) {
       return;
     }
-    if (this.currentPage?.kind === 'chapter') {
+    if (this.currentPage?.kind === 'chapter' || this.currentPage?.kind === 'local-chapter') {
       this.startReaderSession(this.currentPage);
     }
   }

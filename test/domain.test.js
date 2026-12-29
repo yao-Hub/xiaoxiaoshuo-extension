@@ -325,6 +325,95 @@ test('search analytics is flushed when a partial result opens the reader', async
   assert.equal(requests[0].body.metadata.error, undefined);
 });
 
+test('local chapter reading sessions report duration while visible and after resume', async () => {
+  const Module = require('node:module');
+  const originalLoad = Module._load;
+  const originalFetch = global.fetch;
+  const requests = [];
+
+  global.fetch = async (url, options) => {
+    requests.push({ url: String(url), body: JSON.parse(options.body) });
+    return new Response(JSON.stringify({ code: 0, msg: 'ok', data: {} }), { status: 200 });
+  };
+  Module._load = function loadModule(request, parent, isMain) {
+    if (request === 'vscode') {
+      return {};
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  let NovelReaderSidebarProvider;
+  try {
+    ({ NovelReaderSidebarProvider } = require('../src/sidebar/provider'));
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  const provider = Object.create(NovelReaderSidebarProvider.prototype);
+  provider.analyticsContext = {
+    extension: { packageJSON: { version: '0.1.13' } },
+    globalState: {
+      get: () => 'TEST-MACHINE-ID',
+      update: async () => undefined
+    }
+  };
+  provider.historyStore = { history: [], searchHistory: [] };
+  provider.requestManager = { abort() {} };
+  provider.localNovelStore = {
+    async getBook() {
+      return {
+        id: 'local-book-1',
+        title: '本地小说',
+        author: '',
+        chapters: [{ title: '第一章', content: '本地章节正文。' }]
+      };
+    }
+  };
+  provider.currentPage = undefined;
+  provider.loadSequence = 0;
+  provider.currentUrl = '';
+  provider.currentMode = 'local';
+  provider.currentQuery = '';
+  provider.searchInputQuery = '';
+  provider.chapterPageKey = '';
+  provider.readerSession = undefined;
+  provider.readerSessionTimer = undefined;
+  provider.view = {
+    visible: true,
+    webview: { html: '' }
+  };
+  provider.withNavigation = (page) => page;
+
+  try {
+    await provider.openLocalChapter('local-book-1', 0, false);
+    assert.equal(provider.currentPage.kind, 'local-chapter');
+    assert.ok(provider.readerSession);
+
+    provider.readerSession.startedAt = Date.now() - 2000;
+    provider.view.visible = false;
+    provider.finishReaderSession();
+    assert.equal(provider.readerSession, undefined);
+
+    provider.view.visible = true;
+    provider.resumeReaderSession();
+    assert.ok(provider.readerSession);
+    provider.readerSession.startedAt = Date.now() - 2000;
+    provider.finishReaderSession();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    provider.finishReaderSession();
+    global.fetch = originalFetch;
+  }
+
+  const openEvent = requests.find((request) => request.body.eventType === 'reader_open');
+  const sessionEvents = requests.filter((request) => request.body.eventType === 'reader_session');
+  assert.equal(openEvent.body.bookTitle, '本地小说');
+  assert.equal(openEvent.body.metadata.source, 'local');
+  assert.equal(sessionEvents.length, 2);
+  assert.ok(sessionEvents.every((request) => request.body.durationMs >= 1800));
+});
+
 test('server catalog and chapter responses map to plugin pages', () => {
   const catalog = mapResolvedPage(
     {
