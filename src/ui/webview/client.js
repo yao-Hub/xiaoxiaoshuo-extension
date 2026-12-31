@@ -1,24 +1,32 @@
 const { escapeAttribute } = require('../../core/html');
+const {
+  formatPlaybackTime,
+  installAudiobookPlayer,
+  resolvePlaybackOffset
+} = require('../../audiobook/player');
 
 const CLIENT_SCRIPT = String.raw`
     const state = __SAFE_STATE__;
-    const vscode = acquireVsCodeApi();
     const address = document.getElementById('address');
-    const suggestions = document.getElementById('searchSuggestions');
+    let suggestions = document.getElementById('searchSuggestions');
+    const suggestionsHost = document.getElementById('searchSuggestionsHost');
     const toolbar = document.getElementById('toolbar');
     const back = document.getElementById('back');
     const forward = document.getElementById('forward');
     const refresh = document.getElementById('refresh');
     const historyToggle = document.getElementById('historyToggle');
     const bookshelfToggle = document.getElementById('bookshelfToggle');
+    const accountToggle = document.getElementById('accountToggle');
     const toast = document.getElementById('toast');
     const progressElement = document.querySelector('.loading-progress');
     const progressBar = document.querySelector('.loading-progress-bar');
+    const readerShell = document.querySelector('.reader-shell');
 
     address.type = 'text';
     address.placeholder = '输入书名或地址';
     address.value = state.value || '';
     restoreFontSize();
+    state.account = state.account || { loggedIn: false };
     syncBackButton();
     syncForwardButton();
 
@@ -70,7 +78,56 @@ const CLIENT_SCRIPT = String.raw`
       vscode.postMessage({ command: 'bookshelf' });
     });
 
+    accountToggle.addEventListener('click', () => {
+      vscode.postMessage({ command: 'account' });
+    });
+
+    document.addEventListener('submit', (event) => {
+      const form = event.target && event.target.closest ? event.target.closest('#loginForm') : null;
+      if (!form) {
+        return;
+      }
+      event.preventDefault();
+      const username = String(form.querySelector('#loginUsername')?.value || '').trim();
+      const password = String(form.querySelector('#loginPassword')?.value || '');
+      const submit = form.querySelector('#loginSubmit');
+      const status = form.querySelector('#loginStatus');
+      if (!username || !password) {
+        if (status) {
+          status.textContent = '请输入账号和密码。';
+          status.classList.add('is-error');
+        }
+        return;
+      }
+      if (submit) {
+        submit.disabled = true;
+        submit.textContent = '正在登录…';
+      }
+      if (status) {
+        status.textContent = '正在验证账号…';
+        status.classList.remove('is-error');
+      }
+      vscode.postMessage({ command: 'login', username, password });
+    });
+
     document.addEventListener('click', (event) => {
+      const syncHistoryTarget = event.target && event.target.closest ? event.target.closest('[data-sync-history]') : null;
+      if (syncHistoryTarget) {
+        event.preventDefault();
+        syncHistoryTarget.disabled = true;
+        syncHistoryTarget.textContent = '正在同步…';
+        vscode.postMessage({ command: 'syncHistory' });
+        return;
+      }
+
+      const logoutTarget = event.target && event.target.closest ? event.target.closest('[data-logout-account]') : null;
+      if (logoutTarget) {
+        event.preventDefault();
+        logoutTarget.disabled = true;
+        vscode.postMessage({ command: 'logout' });
+        return;
+      }
+
       const removeBookshelfTarget = event.target && event.target.closest ? event.target.closest('[data-remove-bookshelf]') : null;
       if (removeBookshelfTarget) {
         event.preventDefault();
@@ -126,6 +183,21 @@ const CLIENT_SCRIPT = String.raw`
       if (addBookshelfTarget) {
         event.preventDefault();
         vscode.postMessage({ command: 'addBookshelf' });
+        return;
+      }
+
+      const listenTarget = event.target && event.target.closest ? event.target.closest('[data-start-audiobook]') : null;
+      if (listenTarget) {
+        event.preventDefault();
+        if (!state.audiobookContext || !state.audiobookContext.chapterUrl) {
+          showToast('当前章节暂不可播放。');
+          return;
+        }
+        if (!state.account?.loggedIn) {
+          vscode.postMessage({ command: 'loginRequired' });
+          return;
+        }
+        audiobook.start(state.audiobookContext, getAudiobookStartOffset());
         return;
       }
 
@@ -273,15 +345,63 @@ const CLIENT_SCRIPT = String.raw`
         return;
       }
 
+      if (event.data && event.data.command === 'accountState') {
+        state.account = event.data.account || { loggedIn: false };
+        syncAccountButton();
+        return;
+      }
+
+      if (event.data && event.data.command === 'loginResult' && !event.data.ok) {
+        const submit = document.getElementById('loginSubmit');
+        const status = document.getElementById('loginStatus');
+        if (submit) {
+          submit.disabled = false;
+          submit.textContent = '登录 / 注册';
+        }
+        if (status) {
+          status.textContent = event.data.message || '登录失败，请稍后重试。';
+          status.classList.add('is-error');
+        }
+        return;
+      }
+
+      if (event.data && event.data.command === 'accountSessionChanged') {
+        audiobook.stop();
+        if (event.data.reason === 'invalidated') {
+          showToast('账号已在其他设备登录，已回到未登录状态。');
+        }
+        return;
+      }
+
+      if (event.data && event.data.command === 'historySyncDone') {
+        const button = document.querySelector('[data-sync-history]');
+        if (button) {
+          button.disabled = false;
+          button.textContent = state.account?.loggedIn ? '同步数据到云端' : '登录后同步';
+        }
+        return;
+      }
+
+      if (event.data && event.data.command === 'page' && event.data.page) {
+        applyPageUpdate(event.data);
+        return;
+      }
+
       if (event.data && event.data.command === 'searchResults') {
-        const readerShell = document.querySelector('.reader-shell');
         if (readerShell) {
           const scrollTop = readerShell.scrollTop;
           readerShell.innerHTML = event.data.html;
           readerShell.scrollTop = scrollTop;
         }
         if (event.data.complete && progressElement) {
-          progressElement.remove();
+          progressElement.hidden = true;
+          if (progressBar) {
+            progressBar.style.width = '3%';
+          }
+        }
+        if (event.data.searchSuggestionsHtml && suggestionsHost) {
+          suggestionsHost.innerHTML = event.data.searchSuggestionsHtml;
+          suggestions = document.getElementById('searchSuggestions');
         }
         return;
       }
@@ -296,11 +416,60 @@ const CLIENT_SCRIPT = String.raw`
       }
 
       if (event.data && event.data.command === 'progress' && progressElement && progressBar) {
+        progressElement.hidden = false;
         const percent = Math.max(0, Math.min(100, Number(event.data.percent) || 0));
         progressBar.style.width = percent + '%';
         progressElement.setAttribute('aria-valuenow', String(percent));
       }
     });
+
+    function applyPageUpdate(data) {
+      const page = data.page || {};
+      Object.assign(state, data.state || {});
+      document.body.className = 'page-' + (page.kind || '');
+      document.title = page.title || '小小小说';
+      address.value = state.value || '';
+      syncBackButton();
+      syncForwardButton();
+      refresh.disabled = Boolean(page.refreshDisabled);
+      if (readerShell) {
+        readerShell.innerHTML = page.bodyHtml || '';
+        readerShell.scrollTop = 0;
+      }
+      if (progressElement) {
+        progressElement.hidden = !page.loading;
+        progressElement.setAttribute('aria-valuenow', page.loading ? '3' : '0');
+      }
+      if (progressBar) {
+        progressBar.style.width = '3%';
+      }
+      if (suggestionsHost) {
+        suggestionsHost.innerHTML = data.searchSuggestionsHtml || '';
+        suggestions = document.getElementById('searchSuggestions');
+      }
+      showSearchSuggestions(false);
+      hideToast();
+      if (audiobook && typeof audiobook.onPageUpdate === 'function') {
+        audiobook.onPageUpdate(state);
+      }
+    }
+
+    function getAudiobookStartOffset() {
+      if (!readerShell) {
+        return 0;
+      }
+      const paragraphs = [...document.querySelectorAll('.content p[data-content-offset]')];
+      if (!paragraphs.length) {
+        return 0;
+      }
+      const viewport = readerShell.getBoundingClientRect();
+      const visible = paragraphs.find((paragraph) => {
+        const rect = paragraph.getBoundingClientRect();
+        return rect.bottom > viewport.top + 1 && rect.top < viewport.bottom;
+      });
+      const offset = Number(visible?.getAttribute('data-content-offset') || 0);
+      return Number.isFinite(offset) ? Math.max(0, offset) : 0;
+    }
 
     function syncBackButton() {
       back.disabled = !state.canGoBack;
@@ -308,6 +477,19 @@ const CLIENT_SCRIPT = String.raw`
 
     function syncForwardButton() {
       forward.disabled = !state.canGoForward;
+    }
+
+    function syncAccountButton() {
+      if (!accountToggle) {
+        return;
+      }
+      const loggedIn = Boolean(state.account?.loggedIn);
+      const title = loggedIn
+        ? '当前账号：' + (state.account.username || '已登录')
+        : '登录账号';
+      accountToggle.title = title;
+      accountToggle.setAttribute('aria-label', title);
+      accountToggle.classList.toggle('is-authenticated', loggedIn);
     }
 
     function showSearchSuggestions(open) {
@@ -337,10 +519,26 @@ const CLIENT_SCRIPT = String.raw`
       toast.textContent = '';
       toast.style.display = 'none';
     }
+
+    syncAccountButton();
+    vscode.postMessage({ command: 'ready' });
   `;
 
 function renderClientScript(nonce, safeState) {
-  return `<script nonce="${escapeAttribute(nonce)}">${CLIENT_SCRIPT.replace('__SAFE_STATE__', () => safeState)}</script>`;
+  const playerBootstrap = `
+    const vscode = acquireVsCodeApi();
+    const formatPlaybackTime = (${formatPlaybackTime.toString()});
+    const resolvePlaybackOffset = (${resolvePlaybackOffset.toString()});
+    const audiobook = (${installAudiobookPlayer.toString()})(window, {
+      vscode,
+      formatPlaybackTime,
+      resolvePlaybackOffset
+    });
+  `;
+  return `<script nonce="${escapeAttribute(nonce)}">${playerBootstrap}${CLIENT_SCRIPT.replace(
+    '__SAFE_STATE__',
+    () => safeState
+  )}</script>`;
 }
 
 module.exports = { renderClientScript };

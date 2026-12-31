@@ -1,15 +1,22 @@
 const vscode = require('vscode');
+const { AccountSessionStore } = require('./account/session-store');
 const { scheduleExtensionAnalytics } = require('./analytics');
 const { NovelReaderSidebarProvider, VIEW_ID } = require('./sidebar/provider');
 
 let sidebarProvider;
 
 function activate(context) {
-  scheduleExtensionAnalytics(context);
+  const accountSession = new AccountSessionStore(context.secrets, context.globalState);
+  const analyticsContext = {
+    extension: context.extension,
+    globalState: context.globalState,
+    accountSession
+  };
+  scheduleExtensionAnalytics(analyticsContext);
   sidebarProvider = new NovelReaderSidebarProvider(
     context.extensionUri,
     context.globalState,
-    context,
+    analyticsContext,
     context.globalStorageUri
   );
 

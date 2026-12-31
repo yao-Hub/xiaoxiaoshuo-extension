@@ -105,20 +105,36 @@ async function sendAnalyticsEvent(context, event) {
     if (!machineId) {
       return;
     }
-    await fetch(ANALYTICS_URL, {
+    const accountSession = context?.accountSession;
+    let accountToken = accountSession?.token || '';
+    let accountUser = accountSession?.user;
+    if (!accountToken && accountSession) {
+      await accountSession.ready;
+      accountToken = accountSession.token;
+      accountUser = accountSession.user;
+    }
+    const response = await fetch(ANALYTICS_URL, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         'X-Platform': 'extension',
-        'X-Extension-Version': String(context?.extension?.packageJSON?.version || '')
+        'X-Extension-Version': String(context?.extension?.packageJSON?.version || ''),
+        ...(accountToken ? { authorization: `Bearer ${accountToken}` } : {})
       },
       signal: AbortSignal.timeout(10000),
       body: JSON.stringify({
         machineId,
         sessionId: analyticsSessionId,
+        ...(accountUser?.publicId ? { accountId: accountUser.publicId } : {}),
         ...event
       })
     });
+    if (accountToken) {
+      const payload = await response.json().catch(() => undefined);
+      if (response.status === 401 || Number(payload?.code) === 401) {
+        await accountSession.clear('invalidated');
+      }
+    }
   } catch {
     // 打点必须完全无感，任何异常都不能影响插件功能。
   }
@@ -241,6 +257,32 @@ function trackReaderSession(context, page, durationMs) {
   });
 }
 
+function trackAudiobookEvent(context, eventType, input = {}) {
+  if (!['audiobook_start', 'audiobook_error', 'audiobook_session'].includes(eventType)) {
+    return;
+  }
+  const metadata = {
+    chapterTitle: String(input.chapterTitle || '').slice(0, 300),
+    source: String(input.source || '').slice(0, 80),
+    voice: String(input.voice || '').slice(0, 120),
+    rate: Number(input.rate) || 1
+  };
+  if (eventType === 'audiobook_error') {
+    metadata.errorType = String(input.errorType || 'unknown').slice(0, 80);
+    metadata.errorMessage = String(input.errorMessage || '').slice(0, 300);
+  }
+  void sendAnalyticsEvent(context, {
+    eventType,
+    page: 'audiobook',
+    bookTitle: String(input.bookTitle || '').slice(0, 200),
+    chapterUrl: String(input.chapterUrl || '').slice(0, 2048),
+    ...(eventType === 'audiobook_session'
+      ? { durationMs: Math.max(0, Math.round(Number(input.durationMs) || 0)) }
+      : {}),
+    metadata
+  });
+}
+
 function trackLocalUpload(context, book) {
   void sendAnalyticsEvent(context, {
     eventType: 'local_upload',
@@ -282,6 +324,7 @@ module.exports = {
   scheduleExtensionAnalytics,
   trackBookOpen,
   trackLocalUpload,
+  trackAudiobookEvent,
   trackReaderOpen,
   trackReaderSession,
   trackSearch

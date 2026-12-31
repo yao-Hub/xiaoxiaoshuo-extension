@@ -1,7 +1,7 @@
 {
   "name": "xiaoxiaoshuo",
   "displayName": "小小小说 - 小说阅读器",
-  "description": "小说阅读器：在 VS Code 中输入地址或书名，搜索并阅读小说。",
+  "description": "小说阅读器：在 VS Code 中输入地址或书名，搜索、阅读并收听小说。",
   "keywords": [
     "小说",
     "小说阅读",
@@ -9,6 +9,8 @@
     "小说搜索",
     "在线阅读",
     "在线小说",
+    "听书",
+    "语音朗读",
     "网文",
     "网络小说",
     "读书",
@@ -16,7 +18,7 @@
     "novel",
     "novel reader"
   ],
-  "version": "0.1.14",
+  "version": "0.2.0",
   "publisher": "xiaoxiaoshuo",
   "icon": "media/icon.png",
   "license": "MIT",

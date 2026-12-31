@@ -27,7 +27,7 @@ const WEBVIEW_STYLES = String.raw`
     .app {
       position: relative;
       display: grid;
-      grid-template-rows: auto minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr) auto;
       height: 100vh;
     }
 
@@ -113,6 +113,26 @@ const WEBVIEW_STYLES = String.raw`
       stroke-linejoin: round;
     }
 
+    .account-button {
+      position: relative;
+    }
+
+    .account-status-dot {
+      position: absolute;
+      right: 4px;
+      bottom: 4px;
+      display: none;
+      width: 6px;
+      height: 6px;
+      background: var(--vscode-testing-iconPassed, #3fb950);
+      border: 1px solid var(--surface);
+      border-radius: 50%;
+    }
+
+    .account-button.is-authenticated .account-status-dot {
+      display: block;
+    }
+
     .search-suggestions {
       position: absolute;
       top: 47px;
@@ -127,6 +147,10 @@ const WEBVIEW_STYLES = String.raw`
       border: 1px solid var(--vscode-dropdown-border, var(--border));
       border-radius: 5px;
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+
+    #searchSuggestionsHost {
+      display: contents;
     }
 
     .loading-progress {
@@ -228,10 +252,16 @@ const WEBVIEW_STYLES = String.raw`
     .bookshelf-view,
     .list-view,
     .search-view,
-    .history-view {
+    .history-view,
+    .account-view {
       width: min(960px, calc(100% - 24px));
       margin: 0 auto;
       padding: 28px 0 56px;
+    }
+
+    .account-view {
+      width: min(520px, calc(100% - 24px));
+      padding-top: 42px;
     }
 
     h1 {
@@ -254,6 +284,13 @@ const WEBVIEW_STYLES = String.raw`
     .chapter-title-row h1 {
       flex: 1;
       margin: 0;
+    }
+
+    .chapter-actions {
+      display: flex;
+      flex: 0 0 auto;
+      gap: 6px;
+      align-items: center;
     }
 
     .chapter-shelf-button {
@@ -501,6 +538,13 @@ const WEBVIEW_STYLES = String.raw`
       margin-bottom: 12px;
     }
 
+    .history-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .history-sync-button,
     .history-manage-toggle,
     .history-manage-button {
       color: var(--link);
@@ -508,6 +552,19 @@ const WEBVIEW_STYLES = String.raw`
       border: 0;
       cursor: pointer;
       font: inherit;
+    }
+
+    .history-sync-button {
+      padding: 4px 8px;
+      color: var(--vscode-button-foreground);
+      background: var(--vscode-button-background);
+      border-radius: 4px;
+      font-size: 0.8rem;
+    }
+
+    .history-sync-button:disabled {
+      cursor: wait;
+      opacity: 0.62;
     }
 
     .history-manage-toggle {
@@ -582,6 +639,183 @@ const WEBVIEW_STYLES = String.raw`
 
     .history-page-link:hover {
       background: var(--vscode-toolbar-hoverBackground);
+    }
+
+    .history-source {
+      display: inline-block;
+      margin-top: 4px;
+      padding: 1px 6px;
+      color: var(--muted);
+      background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+      border-radius: 999px;
+      font-size: 0.72rem;
+      line-height: 1.45;
+    }
+
+    .history-source-cloud {
+      color: var(--vscode-textLink-foreground);
+      background: color-mix(in srgb, var(--vscode-textLink-foreground) 12%, transparent);
+    }
+
+    .history-source-conflict {
+      color: var(--vscode-inputValidation-warningForeground);
+      background: color-mix(in srgb, var(--vscode-inputValidation-warningForeground) 12%, transparent);
+    }
+
+    .history-source-synced {
+      color: var(--vscode-testing-iconPassed, #3fb950);
+      background: color-mix(in srgb, var(--vscode-testing-iconPassed) 12%, transparent);
+    }
+
+    .account-card {
+      padding: 26px;
+      background: color-mix(in srgb, var(--surface) 82%, var(--reader-bg));
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+    }
+
+    .account-mark {
+      display: grid;
+      place-items: center;
+      width: 44px;
+      height: 44px;
+      margin-bottom: 16px;
+      color: var(--vscode-button-foreground);
+      background: var(--vscode-button-background);
+      border-radius: 12px;
+      font-size: 1.12rem;
+      font-weight: 700;
+    }
+
+    .account-mark svg {
+      width: 22px;
+      height: 22px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .account-card h1 {
+      margin-bottom: 6px;
+      font-size: 1.32rem;
+    }
+
+    .account-lead,
+    .account-note {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.86rem;
+      line-height: 1.55;
+    }
+
+    .account-notice {
+      margin-top: 14px;
+      padding: 9px 11px;
+      color: var(--reader-fg);
+      background: color-mix(in srgb, var(--vscode-focusBorder) 12%, transparent);
+      border-left: 3px solid var(--vscode-focusBorder);
+      border-radius: 3px;
+      font-size: 0.86rem;
+    }
+
+    .account-form {
+      display: grid;
+      gap: 14px;
+      margin-top: 20px;
+    }
+
+    .account-field {
+      display: grid;
+      gap: 6px;
+      color: var(--reader-fg);
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+
+    .account-field input {
+      width: 100%;
+      height: 36px;
+      padding: 0 10px;
+      color: var(--vscode-input-foreground);
+      background: var(--vscode-input-background);
+      border: 1px solid var(--vscode-input-border, var(--border));
+      border-radius: 4px;
+      outline: none;
+      font: inherit;
+      font-weight: 400;
+    }
+
+    .account-field input:focus {
+      border-color: var(--vscode-focusBorder);
+    }
+
+    .account-form-status {
+      min-height: 20px;
+      color: var(--muted);
+      font-size: 0.84rem;
+    }
+
+    .account-form-status.is-error {
+      color: var(--vscode-inputValidation-errorForeground);
+    }
+
+    .account-primary,
+    .account-logout {
+      height: 36px;
+      padding: 0 14px;
+      color: var(--vscode-button-foreground);
+      background: var(--vscode-button-background);
+      border: 0;
+      border-radius: 4px;
+      cursor: pointer;
+      font: inherit;
+      font-weight: 600;
+    }
+
+    .account-primary:hover {
+      background: var(--vscode-button-hoverBackground);
+    }
+
+    .account-primary:disabled {
+      cursor: wait;
+      opacity: 0.62;
+    }
+
+    .account-logout {
+      margin-top: 20px;
+      color: var(--button-fg);
+      background: var(--button-bg);
+      border: 1px solid var(--border);
+    }
+
+    .account-note {
+      margin-top: 16px;
+    }
+
+    .account-details {
+      display: grid;
+      gap: 10px;
+      margin: 22px 0 0;
+    }
+
+    .account-details div {
+      display: grid;
+      grid-template-columns: 76px minmax(0, 1fr);
+      gap: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+
+    .account-details dt {
+      color: var(--muted);
+    }
+
+    .account-details dd {
+      margin: 0;
+      overflow-wrap: anywhere;
     }
 
     .toc-section {
@@ -666,6 +900,127 @@ const WEBVIEW_STYLES = String.raw`
       word-break: break-word;
     }
 
+    .audiobook-player {
+      z-index: 25;
+      min-width: 0;
+      padding: 9px 10px 10px;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.16);
+    }
+
+    .audiobook-player[hidden] {
+      display: none;
+    }
+
+    .audiobook-player-head,
+    .audiobook-controls {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .audiobook-player-head {
+      justify-content: space-between;
+      min-width: 0;
+      margin-bottom: 8px;
+    }
+
+    .audiobook-meta {
+      display: flex;
+      flex: 1;
+      flex-wrap: wrap;
+      gap: 4px 8px;
+      align-items: baseline;
+      min-width: 0;
+    }
+
+    .audiobook-kicker {
+      color: var(--link);
+      font-size: 0.78rem;
+      font-weight: 650;
+    }
+
+    .audiobook-meta strong {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .audiobook-status,
+    .audiobook-time,
+    .audiobook-option span {
+      color: var(--muted);
+      font-size: 0.78rem;
+    }
+
+    .audiobook-status.is-error {
+      color: var(--vscode-inputValidation-errorForeground);
+    }
+
+    .audiobook-controls {
+      flex-wrap: wrap;
+    }
+
+    .audiobook-toggle {
+      min-width: 56px;
+      font-weight: 600;
+    }
+
+    .audiobook-progress-group {
+      display: flex;
+      flex: 1 1 150px;
+      gap: 7px;
+      align-items: center;
+      min-width: 120px;
+    }
+
+    .audiobook-progress-group progress {
+      flex: 1;
+      min-width: 60px;
+      height: 5px;
+      overflow: hidden;
+      border: 0;
+      border-radius: 999px;
+      appearance: none;
+      background: color-mix(in srgb, var(--vscode-progressBar-background) 22%, transparent);
+    }
+
+    .audiobook-progress-group progress::-webkit-progress-bar {
+      background: color-mix(in srgb, var(--vscode-progressBar-background) 22%, transparent);
+    }
+
+    .audiobook-progress-group progress::-webkit-progress-value {
+      background: var(--vscode-progressBar-background);
+      transition: width 180ms linear;
+    }
+
+    .audiobook-option {
+      display: inline-flex;
+      gap: 5px;
+      align-items: center;
+    }
+
+    .audiobook-option select {
+      height: 28px;
+      max-width: 150px;
+      padding: 0 5px;
+      color: var(--vscode-dropdown-foreground);
+      background: var(--vscode-dropdown-background);
+      border: 1px solid var(--vscode-dropdown-border, var(--border));
+      border-radius: 3px;
+      font: inherit;
+    }
+
+    .audiobook-retry[hidden] {
+      display: none;
+    }
+
+    #audiobookAudio {
+      display: none;
+    }
+
     .status {
       padding: 18px 0;
       color: var(--muted);
@@ -695,7 +1050,8 @@ const WEBVIEW_STYLES = String.raw`
       .bookshelf-view,
       .list-view,
       .search-view,
-      .history-view {
+      .history-view,
+      .account-view {
         width: calc(100% - 20px);
         padding-top: 22px;
       }
@@ -732,12 +1088,25 @@ const WEBVIEW_STYLES = String.raw`
         padding-left: 7px;
       }
 
+      .account-card {
+        padding: 20px 16px;
+      }
+
       .search-suggestions {
         top: 85px;
       }
 
       .loading-progress {
         top: 84px;
+      }
+
+      .audiobook-voice-option {
+        flex: 1 1 100%;
+      }
+
+      .audiobook-voice-option select {
+        flex: 1;
+        max-width: none;
       }
     }
   `;

@@ -1,5 +1,6 @@
 const vscode = require('vscode');
 const {
+  trackAudiobookEvent,
   trackBookOpen,
   trackLocalUpload,
   trackReaderOpen,
@@ -14,16 +15,13 @@ const { LocalNovelStore } = require('./stores/local-novel-store');
 const { NavigationStore } = require('./stores/navigation-store');
 const { PageCache } = require('./stores/page-cache');
 const { RequestManager } = require('./stores/request-manager');
+const { AudiobookRequestManager } = require('./stores/audiobook-request-manager');
 const { createServerApi } = require('../server/client');
 const {
-  renderErrorHtml,
-  renderHistoryPage,
   renderHomeHtml,
-  renderLoadingHtml,
-  renderPageHtml,
+  renderPageUpdate,
   renderSearchBody,
-  renderSearchErrorHtml,
-  renderSearchLoadingHtml
+  renderSearchSuggestions
 } = require('../ui/renderer');
 
 const VIEW_CONTAINER_ID = 'xiaoxiaoshuoSidebar';
@@ -37,10 +35,17 @@ class NovelReaderSidebarProvider {
     this.bookshelfStore = new BookshelfStore(storage);
     this.historyStore = new HistoryStore(storage);
     this.localNovelStore = new LocalNovelStore(storage, storageUri);
-    this.serverApi = createServerApi(analyticsContext);
+    this.accountSession = analyticsContext.accountSession;
+    this.serverApi = createServerApi(analyticsContext, {
+      accountSession: this.accountSession
+    });
+    this.accountChangeDisposable = this.accountSession.onDidChange((reason) =>
+      this.handleAccountSessionChange(reason)
+    );
     this.pageCache = new PageCache((url, options) => this.serverApi.resolvePage(url, options));
     this.navigationStore = new NavigationStore();
     this.requestManager = new RequestManager();
+    this.audiobookRequestManager = new AudiobookRequestManager();
     this.currentPage = undefined;
     this.loadSequence = 0;
     this.currentUrl = '';
@@ -53,10 +58,36 @@ class NovelReaderSidebarProvider {
     this.visibilityDisposable = undefined;
     this.viewDisposable = undefined;
     this.view = undefined;
+    this.webviewReady = false;
+    this.pendingPageView = undefined;
+    this.accountReturnState = undefined;
+    this.loginPending = false;
+    this.remoteHistory = [];
+    this.remoteSearchHistory = [];
+    this.syncedHistoryUrls = new Set();
+    this.syncPending = false;
+    this.historyDeletePending = false;
   }
 
   get history() {
-    return this.historyStore.history;
+    const localItems = this.historyStore.history;
+    const local = localItems.map((item) => ({
+      ...item,
+      source: this.syncedHistoryUrls?.has(item.url) ? 'synced' : 'local'
+    }));
+    if (!this.accountSession?.loggedIn) {
+      return local;
+    }
+    const localUrls = new Set(localItems.map((item) => item.url));
+    const remote = this.remoteHistory
+      .filter((item) => !this.syncedHistoryUrls.has(item.url))
+      .map((item) => ({
+        ...item,
+        source: localUrls.has(item.url) ? 'conflict' : 'cloud'
+      }));
+    return [...local, ...remote].sort(
+      (left, right) => (Number(right.lastOpenedAt) || 0) - (Number(left.lastOpenedAt) || 0)
+    );
   }
 
   set history(value) {
@@ -68,7 +99,11 @@ class NovelReaderSidebarProvider {
   }
 
   get searchHistory() {
-    return this.historyStore.searchHistory;
+    const local = this.historyStore.searchHistory;
+    if (!this.accountSession?.loggedIn) {
+      return local;
+    }
+    return [...new Set([...local, ...this.remoteSearchHistory])];
   }
 
   set searchHistory(value) {
@@ -91,10 +126,16 @@ class NovelReaderSidebarProvider {
     this.navigationStore.forwardStack = value;
   }
 
-  resolveWebviewView(webviewView) {
+  async resolveWebviewView(webviewView) {
+    await this.accountSession.ready;
     this.visibilityDisposable?.dispose();
     this.viewDisposable?.dispose();
     this.view = webviewView;
+    this.webviewReady = false;
+    this.pendingPageView = undefined;
+    if (this.accountSession.loggedIn) {
+      void this.loadRemoteAccountData();
+    }
     webviewView.webview.options = {
       enableScripts: true
     };
@@ -115,13 +156,52 @@ class NovelReaderSidebarProvider {
     });
     this.viewDisposable = webviewView.onDidDispose(() => {
       this.finishReaderSession();
+      this.audiobookRequestManager.cancelAll();
       this.view = undefined;
+      this.webviewReady = false;
+      this.pendingPageView = undefined;
       this.visibilityDisposable = undefined;
       this.viewDisposable = undefined;
     });
 
     webviewView.webview.onDidReceiveMessage(async (message) => {
       if (!message || typeof message.command !== 'string') {
+        return;
+      }
+
+      if (message.command === 'ready') {
+        this.webviewReady = true;
+        this.postAccountState();
+        this.flushPendingPageView();
+        return;
+      }
+
+      if (message.command === 'account') {
+        await this.showAccount();
+        return;
+      }
+
+      if (message.command === 'loginRequired') {
+        await this.showAccount('请先登录后使用听书。');
+        return;
+      }
+
+      if (message.command === 'login') {
+        await this.loginAccount(message.username, message.password);
+        return;
+      }
+
+      if (message.command === 'logout') {
+        await this.logoutAccount();
+        return;
+      }
+
+      if (message.command === 'syncHistory') {
+        await this.syncLocalHistoryToCloud();
+        return;
+      }
+
+      if (await this.handleAudiobookMessage(message)) {
         return;
       }
 
@@ -261,12 +341,9 @@ class NovelReaderSidebarProvider {
       this.currentMode === 'local' &&
       (this.currentPage?.kind === 'local-list' || this.currentPage?.kind === 'local-chapter')
     ) {
-      this.view.webview.html = renderPageHtml(
-        this.view.webview,
-        this.withNavigation(this.currentPage),
-        this.history,
-        this.searchHistory
-      );
+      this.presentPage(this.withNavigation(this.currentPage));
+    } else if (this.currentMode === 'account') {
+      this.showAccount();
     } else if (this.currentMode === 'bookshelf') {
       this.showBookshelf(false);
     } else if (this.currentMode === 'history') {
@@ -356,12 +433,7 @@ class NovelReaderSidebarProvider {
       readingUrl: pageInfo.readingUrl
     };
     ++this.loadSequence;
-    this.view.webview.html = renderPageHtml(
-      this.view.webview,
-      this.withNavigation(this.currentPage),
-      this.history,
-      this.searchHistory
-    );
+    this.presentPage(this.withNavigation(this.currentPage));
   }
 
   async search(query, pushCurrent = true) {
@@ -384,13 +456,16 @@ class NovelReaderSidebarProvider {
       return;
     }
 
-    this.view.webview.html = renderSearchLoadingHtml(
-      this.view.webview,
+    this.presentPage({
+      kind: 'loading',
+      url: '',
       value,
-      this.history,
-      this.navigationStack.length > 0,
-      this.forwardStack.length > 0
-    );
+      mode: 'title',
+      title: '正在搜索',
+      message: '正在搜索已支持的小说网站。',
+      backAvailable: this.navigationStack.length > 0,
+      forwardAvailable: this.forwardStack.length > 0
+    });
     const reportProgress = this.createProgressReporter(sequence);
     let hasStreamedResults = false;
     let latestSearchPage;
@@ -414,7 +489,7 @@ class NovelReaderSidebarProvider {
         onProgress: reportProgress,
         onPartialResults: (partialPage) => {
           latestSearchPage = partialPage;
-          if (sequence !== this.loadSequence || !this.view) {
+          if (sequence !== this.loadSequence || !this.view || !this.webviewReady) {
             return;
           }
           this.currentPage = partialPage;
@@ -437,18 +512,18 @@ class NovelReaderSidebarProvider {
       this.currentPage = page;
       trackCurrentSearch(page);
       if (hasStreamedResults) {
-        this.view.webview.postMessage({
-          command: 'searchResults',
-          html: renderSearchBody(page),
-          complete: true
-        });
+        if (this.webviewReady) {
+          this.view.webview.postMessage({
+            command: 'searchResults',
+            html: renderSearchBody(page),
+            searchSuggestionsHtml: renderSearchSuggestions(this.searchHistory),
+            complete: true
+          });
+        } else {
+          this.presentPage(this.withNavigation(page));
+        }
       } else {
-        this.view.webview.html = renderPageHtml(
-          this.view.webview,
-          this.withNavigation(page),
-          this.history,
-          this.searchHistory
-        );
+        this.presentPage(this.withNavigation(page));
       }
     } catch (error) {
       const interrupted =
@@ -459,20 +534,26 @@ class NovelReaderSidebarProvider {
       if (sequence !== this.loadSequence || !this.view) {
         return;
       }
-      this.view.webview.html = renderSearchErrorHtml(
-        this.view.webview,
+      this.presentPage({
+        kind: 'error',
+        url: '',
         value,
-        error instanceof Error ? error.message : String(error),
-        this.history,
-        this.navigationStack.length > 0,
-        this.forwardStack.length > 0
-      );
+        mode: 'title',
+        title: '搜索失败',
+        message: error instanceof Error ? error.message : String(error),
+        backAvailable: this.navigationStack.length > 0,
+        forwardAvailable: this.forwardStack.length > 0
+      });
     } finally {
       this.finishRequest(requestController);
     }
   }
 
   async goBack() {
+    if (this.currentMode === 'account') {
+      await this.closeAccountPage();
+      return;
+    }
     const page = this.navigationStack.pop();
     if (!page || !this.view) {
       this.showToast('没有可返回的上一页。');
@@ -511,14 +592,13 @@ class NovelReaderSidebarProvider {
       if (sequence !== this.loadSequence || !this.view) {
         return;
       }
-      this.view.webview.html = renderHomeHtml(
-        this.view.webview,
-        '',
-        this.history,
-        this.searchHistory,
-        this.navigationStack.length > 0,
-        this.forwardStack.length > 0
-      );
+      this.presentPage({
+        kind: 'home',
+        url: '',
+        title: '小小小说',
+        backAvailable: this.navigationStack.length > 0,
+        forwardAvailable: this.forwardStack.length > 0
+      });
       return;
     }
 
@@ -547,13 +627,306 @@ class NovelReaderSidebarProvider {
       return;
     }
 
-    this.view.webview.html = renderPageHtml(
-      this.view.webview,
-      this.withNavigation(page),
-      this.history,
-      this.searchHistory
-    );
+    this.presentPage(this.withNavigation(page));
     this.trackRenderedReaderPage(page);
+  }
+
+  getAccountState() {
+    const user = this.accountSession.user;
+    if (!user) {
+      return {
+        loggedIn: false
+      };
+    }
+    const audiobook = this.accountSession.permissions.find(
+      (permission) => permission.key === 'audiobook'
+    );
+    let audiobookLabel = '未开通';
+    const remainingMs = audiobook?.remainingMs;
+    if (audiobook && remainingMs !== null && remainingMs !== undefined) {
+      const value = Math.max(0, Number(remainingMs) || 0);
+      audiobookLabel = value > 0 ? `剩余 ${formatAudiobookRemaining(value)}` : '已用完';
+    } else if (audiobook?.enabled) {
+      const expiresAt = audiobook.expiresAt ? Date.parse(audiobook.expiresAt) : 0;
+      if (expiresAt && expiresAt <= Date.now()) {
+        audiobookLabel = '已到期';
+      } else if (expiresAt) {
+        audiobookLabel = `有效期至 ${new Date(expiresAt).toLocaleDateString('zh-CN')}`;
+      } else if (Number(audiobook.trialMinutes) > 0) {
+        audiobookLabel = `${Number(audiobook.trialMinutes)} 分钟试用`;
+      } else {
+        audiobookLabel = '已开通';
+      }
+    }
+    return {
+      loggedIn: true,
+      publicId: user.publicId,
+      username: user.username,
+      audiobookLabel
+    };
+  }
+
+  createAccountPage(reason = '') {
+    const account = this.getAccountState();
+    return {
+      kind: account.loggedIn ? 'account' : 'login',
+      source: 'app',
+      url: '',
+      title: account.loggedIn ? '账号' : '登录',
+      backAvailable: Boolean(this.accountReturnState),
+      forwardAvailable: false,
+      account,
+      lastUsername: this.accountSession.lastUsername,
+      message: reason
+    };
+  }
+
+  async showAccount(reason = '') {
+    await this.accountSession.ready;
+    if (!this.view) {
+      return;
+    }
+    if (this.currentMode !== 'account') {
+      this.finishReaderSession();
+      this.abortActiveRequest();
+      this.accountReturnState = this.currentPage
+        ? {
+            page: this.currentPage,
+            mode: this.currentMode,
+            currentUrl: this.currentUrl,
+            currentQuery: this.currentQuery,
+            searchInputQuery: this.searchInputQuery
+          }
+        : undefined;
+    }
+    const page = this.createAccountPage(reason);
+    this.currentPage = page;
+    this.currentMode = 'account';
+    this.currentQuery = '';
+    ++this.loadSequence;
+    this.presentPage(page);
+  }
+
+  async closeAccountPage() {
+    const returnState = this.accountReturnState;
+    this.accountReturnState = undefined;
+    if (!returnState) {
+      this.currentPage = undefined;
+      this.currentMode = 'url';
+      this.currentUrl = '';
+      this.currentQuery = '';
+      this.searchInputQuery = '';
+      this.presentPage({
+        kind: 'home',
+        url: '',
+        title: '小小小说',
+        backAvailable: this.navigationStack.length > 0,
+        forwardAvailable: this.forwardStack.length > 0
+      });
+      return;
+    }
+    this.currentPage = returnState.page;
+    this.currentMode = returnState.mode;
+    this.currentUrl = returnState.currentUrl;
+    this.currentQuery = returnState.currentQuery;
+    this.searchInputQuery = returnState.searchInputQuery;
+    this.presentPage(this.withNavigation(returnState.page));
+    if (returnState.page.kind === 'chapter' || returnState.page.kind === 'local-chapter') {
+      this.startReaderSession(returnState.page);
+    }
+  }
+
+  async loginAccount(usernameInput, passwordInput) {
+    if (this.loginPending) {
+      return;
+    }
+    const username = String(usernameInput || '').trim();
+    const password = String(passwordInput || '');
+    if (!username || !password) {
+      this.postMessage({
+        command: 'loginResult',
+        ok: false,
+        message: '请输入账号和密码。'
+      });
+      return;
+    }
+
+    this.loginPending = true;
+    try {
+      await this.serverApi.loginAccount({ username, password });
+      this.loginPending = false;
+      await this.closeAccountPage();
+      this.postAccountState();
+      void this.loadRemoteAccountData();
+      this.showToast('登录成功，已使用当前账号进行听书。');
+    } catch (error) {
+      this.loginPending = false;
+      this.postMessage({
+        command: 'loginResult',
+        ok: false,
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  async logoutAccount() {
+    try {
+      await this.serverApi.logoutAccount();
+    } catch (error) {
+      this.showToast(`退出登录状态失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async syncLocalHistoryToCloud() {
+    if (!this.accountSession?.loggedIn) {
+      await this.showAccount('请先登录后同步本机历史。');
+      return;
+    }
+    if (this.syncPending) {
+      return;
+    }
+    this.syncPending = true;
+    try {
+      this.updateSyncedHistoryUrls();
+      const remoteSearchHistory = new Set(this.remoteSearchHistory);
+      const pendingSearchHistory = this.historyStore.searchHistory.filter(
+        (query) => !remoteSearchHistory.has(query)
+      );
+      const pendingReadingHistory = this.historyStore.history.filter(
+        (item) => !this.syncedHistoryUrls.has(item.url)
+      );
+      if (!pendingSearchHistory.length && !pendingReadingHistory.length) {
+        this.postMessage({ command: 'historySyncDone', ok: true });
+        this.showToast('本机没有需要同步的内容。');
+        return;
+      }
+      for (const query of pendingSearchHistory) {
+        await this.serverApi.saveSearchHistory(query);
+      }
+      for (const item of pendingReadingHistory) {
+        await this.serverApi.saveReadingHistory(toCloudReadingHistory(item));
+      }
+      await this.loadRemoteAccountData({ rethrow: true });
+      await this.reconcileSyncedHistory();
+      this.postMessage({ command: 'historySyncDone', ok: true });
+      this.showToast('本机历史已同步到当前账号云端。');
+    } catch (error) {
+      this.postMessage({ command: 'historySyncDone', ok: false });
+      this.showToast(`同步失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      this.syncPending = false;
+    }
+  }
+
+  postAccountState() {
+    this.postMessage({
+      command: 'accountState',
+      account: this.getAccountState()
+    });
+  }
+
+  async loadRemoteAccountData({ rethrow = false } = {}) {
+    if (!this.accountSession?.loggedIn) {
+      this.remoteHistory = [];
+      this.remoteSearchHistory = [];
+      this.syncedHistoryUrls.clear();
+      return;
+    }
+    const publicId = this.accountSession.user?.publicId;
+    try {
+      const data = await this.serverApi.getUserData();
+      if (!publicId || this.accountSession.user?.publicId !== publicId) {
+        return;
+      }
+      this.remoteSearchHistory = Array.isArray(data.searchHistory)
+        ? data.searchHistory.map((item) => String(item || '').trim()).filter(Boolean)
+        : [];
+      this.remoteHistory = Array.isArray(data.readingHistory)
+        ? data.readingHistory
+            .map((item) => ({
+              url: String(item.chapterUrl || item.key || ''),
+              title: String(item.chapterTitle || item.bookTitle || '未命名阅读记录'),
+              bookTitle: String(item.bookTitle || ''),
+              kind: 'chapter',
+              lastOpenedAt: Number(item.updatedAt) || 0,
+              source: 'cloud'
+            }))
+            .filter((item) => item.url)
+        : [];
+      this.updateSyncedHistoryUrls();
+      if (this.currentMode === 'history') {
+        this.refreshHistoryPage();
+      }
+    } catch (error) {
+      if (rethrow) {
+        throw error;
+      }
+      // 登录状态允许先完成，云端历史加载失败不影响本机阅读。
+    }
+  }
+
+  updateSyncedHistoryUrls() {
+    const remoteByUrl = new Map(this.remoteHistory.map((item) => [item.url, item]));
+    this.syncedHistoryUrls = new Set(
+      this.historyStore.history
+        .filter((item) => {
+          const remote = remoteByUrl.get(item.url);
+          return (
+            remote && remote.title === item.title && remote.bookTitle === (item.bookTitle || '')
+          );
+        })
+        .map((item) => item.url)
+    );
+  }
+
+  async reconcileSyncedHistory() {
+    const remoteByUrl = new Map(this.remoteHistory.map((item) => [item.url, item]));
+    let changed = false;
+    this.historyStore.history = this.historyStore.history.map((item) => {
+      const remote = remoteByUrl.get(item.url);
+      if (!remote || remote.lastOpenedAt <= (Number(item.lastOpenedAt) || 0)) {
+        return item;
+      }
+      changed = true;
+      return {
+        ...item,
+        title: remote.title,
+        bookTitle: remote.bookTitle,
+        lastOpenedAt: remote.lastOpenedAt
+      };
+    });
+    if (changed) {
+      await this.historyStore.persistHistory();
+    }
+    this.updateSyncedHistoryUrls();
+    if (this.currentMode === 'history') {
+      this.refreshHistoryPage();
+    }
+  }
+
+  handleAccountSessionChange(reason) {
+    if (!this.accountSession.loggedIn || reason === 'login') {
+      this.remoteHistory = [];
+      this.remoteSearchHistory = [];
+      this.syncedHistoryUrls.clear();
+    } else {
+      this.updateSyncedHistoryUrls();
+    }
+    this.postAccountState();
+    if (!this.view || !this.webviewReady) {
+      return;
+    }
+    this.view.webview.postMessage({
+      command: 'accountSessionChanged',
+      reason
+    });
+    if (this.currentMode === 'account') {
+      const page = this.createAccountPage();
+      this.currentPage = page;
+      this.presentPage(page);
+    } else if (this.currentMode === 'history') {
+      this.refreshHistoryPage();
+    }
   }
 
   async showHistory(pushCurrent = true) {
@@ -570,19 +943,21 @@ class NovelReaderSidebarProvider {
       kind: 'history',
       source: 'app',
       url: '',
-      title: '历史'
+      title: '历史',
+      accountLoggedIn: Boolean(this.accountSession?.loggedIn)
     };
     this.currentPage = page;
     this.currentMode = 'history';
     this.currentQuery = '';
     ++this.loadSequence;
-    this.view.webview.html = renderHistoryPage(
-      this.view.webview,
-      this.history,
-      this.searchHistory,
-      this.navigationStack.length > 0,
-      this.forwardStack.length > 0
-    );
+    this.presentPage({
+      kind: 'history',
+      url: '',
+      title: '历史',
+      accountLoggedIn: Boolean(this.accountSession?.loggedIn),
+      backAvailable: this.navigationStack.length > 0,
+      forwardAvailable: this.forwardStack.length > 0
+    });
   }
 
   async showBookshelf(pushCurrent = true) {
@@ -606,12 +981,7 @@ class NovelReaderSidebarProvider {
     this.currentMode = 'bookshelf';
     this.currentQuery = '';
     ++this.loadSequence;
-    this.view.webview.html = renderPageHtml(
-      this.view.webview,
-      this.withNavigation(page),
-      this.history,
-      this.searchHistory
-    );
+    this.presentPage(this.withNavigation(page));
   }
 
   async importLocalNovel() {
@@ -681,12 +1051,7 @@ class NovelReaderSidebarProvider {
     this.currentQuery = '';
     this.searchInputQuery = '';
     ++this.loadSequence;
-    this.view.webview.html = renderPageHtml(
-      this.view.webview,
-      this.withNavigation(page),
-      this.history,
-      this.searchHistory
-    );
+    this.presentPage(this.withNavigation(page));
   }
 
   async openLocalChapter(id, index, pushCurrent = true) {
@@ -727,12 +1092,7 @@ class NovelReaderSidebarProvider {
     this.currentQuery = '';
     this.searchInputQuery = '';
     ++this.loadSequence;
-    this.view.webview.html = renderPageHtml(
-      this.view.webview,
-      this.withNavigation(page),
-      this.history,
-      this.searchHistory
-    );
+    this.presentPage(this.withNavigation(page));
     this.trackRenderedReaderPage(page);
   }
 
@@ -767,12 +1127,7 @@ class NovelReaderSidebarProvider {
       ...this.currentPage,
       items: this.bookshelf
     };
-    this.view.webview.html = renderPageHtml(
-      this.view.webview,
-      this.withNavigation(this.currentPage),
-      this.history,
-      this.searchHistory
-    );
+    this.presentPage(this.withNavigation(this.currentPage));
   }
 
   async refresh() {
@@ -783,6 +1138,11 @@ class NovelReaderSidebarProvider {
 
     if (this.currentMode === 'bookshelf') {
       await this.showBookshelf(false);
+      return;
+    }
+
+    if (this.currentMode === 'account') {
+      await this.showAccount();
       return;
     }
 
@@ -816,14 +1176,13 @@ class NovelReaderSidebarProvider {
     }
 
     this.currentPage = undefined;
-    this.view.webview.html = renderHomeHtml(
-      this.view.webview,
-      '',
-      this.history,
-      this.searchHistory,
-      this.navigationStack.length > 0,
-      this.forwardStack.length > 0
-    );
+    this.presentPage({
+      kind: 'home',
+      url: '',
+      title: '小小小说',
+      backAvailable: this.navigationStack.length > 0,
+      forwardAvailable: this.forwardStack.length > 0
+    });
   }
 
   async loadPage(url, force = false, pageOptions = {}) {
@@ -849,14 +1208,15 @@ class NovelReaderSidebarProvider {
         }
       }
 
-      this.view.webview.html = renderLoadingHtml(
-        this.view.webview,
+      this.presentPage({
+        kind: 'loading',
         url,
-        this.history,
-        this.searchInputQuery || url,
-        this.navigationStack.length > 0,
-        this.forwardStack.length > 0
-      );
+        value: this.searchInputQuery || url,
+        title: '正在加载',
+        message: '正在读取页面内容。',
+        backAvailable: this.navigationStack.length > 0,
+        forwardAvailable: this.forwardStack.length > 0
+      });
       const reportProgress = this.createProgressReporter(sequence);
       let page = await this.fetchPage(url, reportProgress, requestController.signal);
       if (pageOptions.bookTitle && !page.bookTitle) {
@@ -888,15 +1248,15 @@ class NovelReaderSidebarProvider {
         return;
       }
 
-      this.view.webview.html = renderErrorHtml(
-        this.view.webview,
+      this.presentPage({
+        kind: 'error',
         url,
-        error instanceof Error ? error.message : String(error),
-        this.history,
-        this.searchInputQuery || url,
-        this.navigationStack.length > 0,
-        this.forwardStack.length > 0
-      );
+        value: this.searchInputQuery || url,
+        title: '读取失败',
+        message: error instanceof Error ? error.message : String(error),
+        backAvailable: this.navigationStack.length > 0,
+        forwardAvailable: this.forwardStack.length > 0
+      });
     } finally {
       this.finishRequest(requestController);
     }
@@ -917,12 +1277,7 @@ class NovelReaderSidebarProvider {
       return;
     }
 
-    this.view.webview.html = renderPageHtml(
-      this.view.webview,
-      this.withNavigation(page),
-      this.history,
-      this.searchHistory
-    );
+    this.presentPage(this.withNavigation(page));
     this.trackRenderedReaderPage(page);
     this.prefetchNextPage(page.nextUrl);
   }
@@ -944,6 +1299,18 @@ class NovelReaderSidebarProvider {
   }
 
   async rememberSearch(query) {
+    const value = String(query || '').trim();
+    if (!value) {
+      return;
+    }
+    if (this.accountSession?.loggedIn) {
+      this.remoteSearchHistory = [
+        value,
+        ...this.remoteSearchHistory.filter((item) => item !== value)
+      ].slice(0, 20);
+      void this.serverApi.saveSearchHistory(value).catch(() => undefined);
+      return;
+    }
     await this.historyStore.rememberSearch(query);
   }
 
@@ -962,28 +1329,69 @@ class NovelReaderSidebarProvider {
       return;
     }
     ++this.loadSequence;
-    this.view.webview.html = renderHistoryPage(
-      this.view.webview,
-      this.history,
-      this.searchHistory,
-      this.navigationStore.backAvailable,
-      this.navigationStore.forwardAvailable
-    );
+    this.presentPage({
+      kind: 'history',
+      url: '',
+      title: '历史',
+      accountLoggedIn: Boolean(this.accountSession?.loggedIn),
+      backAvailable: this.navigationStore.backAvailable,
+      forwardAvailable: this.navigationStore.forwardAvailable
+    });
   }
 
   async deleteReadingHistory(url) {
-    await this.historyStore.deleteReadingHistory(url);
-    this.refreshHistoryPage();
+    await this.deleteReadingHistoryItems([url]);
   }
 
   async deleteReadingHistoryItems(urls) {
-    await this.historyStore.deleteReadingHistoryItems(urls);
-    this.refreshHistoryPage();
+    const selected = new Set(
+      (Array.isArray(urls) ? urls : []).map((url) => String(url || '').trim()).filter(Boolean)
+    );
+    if (!selected.size || this.historyDeletePending) {
+      return;
+    }
+    this.historyDeletePending = true;
+    try {
+      if (this.accountSession?.loggedIn) {
+        try {
+          for (const url of selected) {
+            await this.serverApi.removeReadingHistory(url);
+          }
+        } catch (error) {
+          this.showToast(`删除失败：${error instanceof Error ? error.message : String(error)}`);
+          return;
+        }
+        this.remoteHistory = this.remoteHistory.filter((item) => !selected.has(item.url));
+      }
+      await this.historyStore.deleteReadingHistoryItems([...selected]);
+      this.updateSyncedHistoryUrls();
+      this.refreshHistoryPage();
+    } finally {
+      this.historyDeletePending = false;
+    }
   }
 
   async clearReadingHistory() {
-    await this.historyStore.clearReadingHistory();
-    this.refreshHistoryPage();
+    if (this.historyDeletePending) {
+      return;
+    }
+    this.historyDeletePending = true;
+    try {
+      if (this.accountSession?.loggedIn) {
+        try {
+          await this.serverApi.removeReadingHistory();
+        } catch (error) {
+          this.showToast(`清空失败：${error instanceof Error ? error.message : String(error)}`);
+          return;
+        }
+        this.remoteHistory = [];
+      }
+      await this.historyStore.clearReadingHistory();
+      this.updateSyncedHistoryUrls();
+      this.refreshHistoryPage();
+    } finally {
+      this.historyDeletePending = false;
+    }
   }
   pushCurrentPage() {
     this.navigationStore.pushCurrent(this.currentPage);
@@ -1079,14 +1487,40 @@ class NovelReaderSidebarProvider {
 
   dispose() {
     this.finishReaderSession();
+    this.audiobookRequestManager.cancelAll();
+    this.accountChangeDisposable?.();
     this.visibilityDisposable?.dispose();
     this.viewDisposable?.dispose();
     this.visibilityDisposable = undefined;
     this.viewDisposable = undefined;
     this.view = undefined;
+    this.webviewReady = false;
+    this.pendingPageView = undefined;
   }
 
   async rememberPage(page, fallbackUrl) {
+    if (page?.kind !== 'chapter') {
+      return;
+    }
+    const url = page.url || fallbackUrl;
+    if (!url) {
+      return;
+    }
+    if (this.accountSession?.loggedIn) {
+      const updatedAt = Date.now();
+      const entry = {
+        url,
+        title: page.title || url,
+        bookTitle: page.bookTitle || '',
+        kind: 'chapter',
+        lastOpenedAt: updatedAt,
+        source: 'cloud'
+      };
+      this.remoteHistory = [entry, ...this.remoteHistory.filter((item) => item.url !== url)];
+      const cloudItem = toCloudReadingHistory({ ...page, updatedAt }, url);
+      void this.serverApi.saveReadingHistory(cloudItem).catch(() => undefined);
+      return;
+    }
     await this.historyStore.rememberPage(page, fallbackUrl);
   }
   beginRequest() {
@@ -1100,10 +1534,169 @@ class NovelReaderSidebarProvider {
   abortActiveRequest() {
     this.requestManager.abort();
   }
-  showToast(message) {
-    if (this.view) {
-      this.view.webview.postMessage({ command: 'toast', message });
+
+  presentPage(page, history = this.history, searchHistory = this.searchHistory) {
+    if (!this.view) {
+      return;
     }
+    const pageWithAccountState =
+      page?.kind === 'history'
+        ? {
+            ...page,
+            accountLoggedIn: Boolean(this.accountSession?.loggedIn)
+          }
+        : page;
+    const message = {
+      command: 'page',
+      ...renderPageUpdate(pageWithAccountState, history, searchHistory)
+    };
+    if (!this.webviewReady) {
+      this.pendingPageView = message;
+      return;
+    }
+    this.view.webview.postMessage(message);
+  }
+
+  flushPendingPageView() {
+    if (!this.view || !this.webviewReady || !this.pendingPageView) {
+      return;
+    }
+    this.view.webview.postMessage(this.pendingPageView);
+    this.pendingPageView = undefined;
+  }
+
+  async handleAudiobookMessage(message) {
+    if (message.command === 'ttsCancel') {
+      this.audiobookRequestManager.cancel(String(message.requestId || ''));
+      return true;
+    }
+    if (message.command === 'ttsTrack') {
+      trackAudiobookEvent(this.analyticsContext, message.eventType, message.input);
+      if (message.eventType === 'audiobook_session') {
+        const audiobook = this.accountSession.permissions.find(
+          (permission) => permission.key === 'audiobook'
+        );
+        const remainingMs = audiobook?.remainingMs;
+        if (remainingMs !== null && remainingMs !== undefined) {
+          const durationMs = Math.max(0, Number(message.input?.durationMs) || 0);
+          await this.setAudiobookRemaining(Math.max(0, Number(remainingMs) - durationMs));
+        }
+      }
+      return true;
+    }
+    if (message.command === 'ttsVoices') {
+      if (!(await this.requireAudiobookAccount(message))) {
+        return true;
+      }
+      await this.runAudiobookRequest(message, (signal) => this.serverApi.getTtsVoices({ signal }));
+      return true;
+    }
+    if (message.command === 'ttsSynthesize') {
+      if (!(await this.requireAudiobookAccount(message))) {
+        return true;
+      }
+      const data = await this.runAudiobookRequest(message, (signal) =>
+        this.serverApi.synthesizeChapter(message.input || {}, { signal })
+      );
+      if (data?.audiobookRemainingMs !== null && data?.audiobookRemainingMs !== undefined) {
+        await this.setAudiobookRemaining(data.audiobookRemainingMs);
+      }
+      return true;
+    }
+    if (message.command === 'ttsProbeAudio') {
+      await this.runAudiobookRequest(message, (signal) =>
+        this.serverApi.probeTtsAudio(message.url, { signal })
+      );
+      return true;
+    }
+    if (message.command === 'openAudiobookChapter') {
+      const normalized = normalizeUrl(message.url);
+      if (!normalized.ok) {
+        this.showToast(normalized.message);
+        return true;
+      }
+      await this.openUrl(normalized.url, { preserveSearchInput: true });
+      return true;
+    }
+    return false;
+  }
+
+  async requireAudiobookAccount(message) {
+    if (this.accountSession) {
+      await this.accountSession.ready;
+    }
+    if (this.accountSession?.loggedIn) {
+      return true;
+    }
+    this.postAudiobookResponse({
+      command: 'ttsResponse',
+      requestId: String(message.requestId || ''),
+      ok: false,
+      error: {
+        name: 'AuthenticationError',
+        message: '请先登录后使用听书。',
+        status: 401,
+        code: 401
+      }
+    });
+    await this.showAccount('请先登录后使用听书。');
+    return false;
+  }
+
+  async runAudiobookRequest(message, work) {
+    const requestId = String(message.requestId || '');
+    const controller = this.audiobookRequestManager.begin(requestId);
+    try {
+      const data = await work(controller.signal);
+      this.postAudiobookResponse({
+        command: 'ttsResponse',
+        requestId,
+        ok: true,
+        data
+      });
+      return data;
+    } catch (error) {
+      if (Number(error?.status) === 403 && /听书时长已用完/.test(String(error?.message || ''))) {
+        await this.setAudiobookRemaining(0);
+      }
+      this.postAudiobookResponse({
+        command: 'ttsResponse',
+        requestId,
+        ok: false,
+        error: {
+          name: error?.name || 'Error',
+          message: error instanceof Error ? error.message : String(error),
+          status: Number(error?.status) || 0,
+          code: Number(error?.code) || 0
+        }
+      });
+      return undefined;
+    } finally {
+      this.audiobookRequestManager.finish(requestId, controller);
+    }
+  }
+
+  async setAudiobookRemaining(remainingMs) {
+    const value = Math.max(0, Math.round(Number(remainingMs)));
+    if (!Number.isFinite(value)) {
+      return;
+    }
+    await this.accountSession.updateAudiobookRemaining(value);
+    this.postAccountState();
+  }
+
+  postAudiobookResponse(message) {
+    this.postMessage(message);
+  }
+
+  postMessage(message) {
+    if (this.view) {
+      this.view.webview.postMessage(message);
+    }
+  }
+
+  showToast(message) {
+    this.postMessage({ command: 'toast', message });
   }
 
   createProgressReporter(sequence) {
@@ -1131,6 +1724,36 @@ class NovelReaderSidebarProvider {
 function isCatalogUnavailableError(error) {
   const message = error instanceof Error ? error.message : String(error);
   return /HTTP 404|没有识别到(?:章节)?目录|没有找到(?:章节)?目录|暂无目录/i.test(message);
+}
+
+function toCloudReadingHistory(input, fallbackUrl = '') {
+  const chapterUrl = String(input.chapterUrl || input.url || fallbackUrl || '').trim();
+  const updatedAt = Number(input.updatedAt || input.lastOpenedAt) || Date.now();
+  return {
+    key: chapterUrl,
+    bookTitle: String(input.bookTitle || ''),
+    chapterTitle: String(input.chapterTitle || input.title || ''),
+    chapterUrl,
+    catalogUrl: String(input.catalogUrl || ''),
+    coverUrl: String(input.coverUrl || ''),
+    scrollTop: Math.max(0, Number(input.scrollTop) || 0),
+    pageIndex: Math.max(0, Math.round(Number(input.pageIndex) || 0)),
+    progress: input.progress ?? null,
+    updatedAt
+  };
+}
+
+function formatAudiobookRemaining(durationMs) {
+  const totalSeconds = Math.max(1, Math.ceil(Number(durationMs) / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes && seconds) {
+    return `${minutes} 分 ${seconds} 秒`;
+  }
+  if (minutes) {
+    return `${minutes} 分钟`;
+  }
+  return `${seconds} 秒`;
 }
 
 module.exports = {

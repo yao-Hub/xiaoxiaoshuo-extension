@@ -33,6 +33,10 @@ function getPanelTitle(page) {
     return '书架';
   }
 
+  if (page && (page.kind === 'login' || page.kind === 'account')) {
+    return page.kind === 'account' ? '账号' : '登录';
+  }
+
   if (page && page.kind === 'local-list') {
     const title = getDisplayTitle(page.title, '');
     return title ? `本地: ${title}` : '本地小说';
@@ -73,16 +77,19 @@ function renderLoadingHtml(
   backAvailable = false,
   forwardAvailable = false
 ) {
-  return renderShell(webview, {
-    kind: 'loading',
-    url,
-    value,
-    history,
-    backAvailable,
-    forwardAvailable,
-    title: '正在加载',
-    body: '<div class="status">正在读取页面内容。</div>'
-  });
+  return renderPageHtml(
+    webview,
+    {
+      kind: 'loading',
+      url,
+      value,
+      backAvailable,
+      forwardAvailable,
+      title: '正在加载',
+      message: '正在读取页面内容。'
+    },
+    history
+  );
 }
 
 function renderErrorHtml(
@@ -94,16 +101,19 @@ function renderErrorHtml(
   backAvailable = false,
   forwardAvailable = false
 ) {
-  return renderShell(webview, {
-    kind: 'error',
-    url,
-    value,
-    history,
-    backAvailable,
-    forwardAvailable,
-    title: '读取失败',
-    body: `<div class="status error">${escapeHtml(message)}</div>`
-  });
+  return renderPageHtml(
+    webview,
+    {
+      kind: 'error',
+      url,
+      value,
+      backAvailable,
+      forwardAvailable,
+      title: '读取失败',
+      message
+    },
+    history
+  );
 }
 
 function renderSearchLoadingHtml(
@@ -113,17 +123,20 @@ function renderSearchLoadingHtml(
   backAvailable = false,
   forwardAvailable = false
 ) {
-  return renderShell(webview, {
-    kind: 'loading',
-    url: '',
-    value: query,
-    mode: 'title',
-    history,
-    backAvailable,
-    forwardAvailable,
-    title: '正在搜索',
-    body: '<div class="status">正在搜索已支持的小说网站。</div>'
-  });
+  return renderPageHtml(
+    webview,
+    {
+      kind: 'loading',
+      url: '',
+      value: query,
+      mode: 'title',
+      backAvailable,
+      forwardAvailable,
+      title: '正在搜索',
+      message: '正在搜索已支持的小说网站。'
+    },
+    history
+  );
 }
 
 function renderSearchErrorHtml(
@@ -134,17 +147,20 @@ function renderSearchErrorHtml(
   backAvailable = false,
   forwardAvailable = false
 ) {
-  return renderShell(webview, {
-    kind: 'error',
-    url: '',
-    value: query,
-    mode: 'title',
-    history,
-    backAvailable,
-    forwardAvailable,
-    title: '搜索失败',
-    body: `<div class="status error">${escapeHtml(message)}</div>`
-  });
+  return renderPageHtml(
+    webview,
+    {
+      kind: 'error',
+      url: '',
+      value: query,
+      mode: 'title',
+      backAvailable,
+      forwardAvailable,
+      title: '搜索失败',
+      message
+    },
+    history
+  );
 }
 
 function renderHomeHtml(
@@ -155,144 +171,262 @@ function renderHomeHtml(
   backAvailable = false,
   forwardAvailable = false
 ) {
-  return renderShell(webview, {
-    kind: 'home',
-    url,
+  return renderPageHtml(
+    webview,
+    {
+      kind: 'home',
+      url,
+      backAvailable,
+      forwardAvailable,
+      title: '小小小说',
+      message: '在上方输入书名或地址，然后按回车读取。'
+    },
     history,
-    searchHistory,
-    backAvailable,
-    forwardAvailable,
-    title: '小小小说',
-    pageTitle: '小小小说',
-    body: '<div class="status">在上方输入书名或地址，然后按回车读取。</div>'
-  });
+    searchHistory
+  );
 }
 
-function renderPageHtml(webview, page, history = [], searchHistory = []) {
-  if (!page) {
-    return renderErrorHtml(webview, '', '页面内容为空。');
+function getAudiobookContext(page) {
+  if (page.kind === 'chapter' && String(page.content || '').trim() && !page.contentUnavailable) {
+    return {
+      chapterUrl: String(page.url || ''),
+      chapterTitle: String(page.title || ''),
+      bookTitle: String(page.bookTitle || '') || String(page.title || ''),
+      catalogUrl: String(page.catalogUrl || ''),
+      nextUrl: String(page.nextUrl || ''),
+      source: String(page.source || ''),
+      bookKey: String(page.bookTitle || page.catalogUrl || page.url || '')
+    };
   }
+  if (page.kind === 'list') {
+    return {
+      bookKey: String(page.bookTitle || page.title || page.url || '')
+    };
+  }
+  if (page.kind === 'local-list' || page.kind === 'local-chapter') {
+    return {
+      bookKey: `local:${page.localBookId || ''}`
+    };
+  }
+  if (page.kind === 'catalog-unavailable') {
+    return {
+      bookKey: String(page.title || page.readingUrl || '')
+    };
+  }
+  return undefined;
+}
+
+function getPagePresentation(pageInput, history = []) {
+  const page = pageInput || {
+    kind: 'error',
+    url: '',
+    title: '读取失败',
+    message: '页面内容为空。'
+  };
+  const base = {
+    backAvailable: Boolean(page.backAvailable),
+    forwardAvailable: Boolean(page.forwardAvailable)
+  };
 
   if (page.kind === 'search') {
-    return renderShell(webview, {
+    return {
+      ...base,
       kind: 'search',
       url: '',
       value: page.query || '',
+      address: page.query || '',
       mode: 'title',
       title: page.title || '搜索',
       pageTitle: getPanelTitle(page),
-      backAvailable: Boolean(page.backAvailable),
-      forwardAvailable: Boolean(page.forwardAvailable),
-      history,
-      searchHistory,
-      body: renderSearchBody(page)
-    });
+      bodyHtml: renderSearchBody(page)
+    };
   }
 
   if (page.kind === 'history') {
-    return renderShell(webview, {
+    return {
+      ...base,
       kind: 'history',
       url: '',
       value: '',
+      address: '',
       title: '历史',
       pageTitle: '历史',
-      backAvailable: Boolean(page.backAvailable),
-      forwardAvailable: Boolean(page.forwardAvailable),
-      history,
-      searchHistory,
-      body: renderHistoryPageBody(history)
-    });
+      bodyHtml: renderHistoryPageBody(history, Boolean(page.accountLoggedIn))
+    };
+  }
+
+  if (page.kind === 'login' || page.kind === 'account') {
+    return {
+      ...base,
+      kind: page.kind,
+      url: '',
+      value: '',
+      address: '',
+      title: page.kind === 'account' ? '账号' : '登录',
+      pageTitle: page.kind === 'account' ? '账号' : '登录',
+      bodyHtml: renderAccountPageBody(page)
+    };
   }
 
   if (page.kind === 'bookshelf') {
-    return renderShell(webview, {
+    return {
+      ...base,
       kind: 'bookshelf',
       url: '',
       value: '',
+      address: '',
       title: '书架',
       pageTitle: '书架',
-      backAvailable: Boolean(page.backAvailable),
-      forwardAvailable: Boolean(page.forwardAvailable),
-      history,
-      searchHistory,
-      body: renderBookshelfBody(page.items)
-    });
+      bodyHtml: renderBookshelfBody(page.items)
+    };
   }
 
   if (page.kind === 'local-list') {
-    return renderShell(webview, {
+    return {
+      ...base,
       kind: 'local-list',
       url: '',
       value: '',
+      address: '',
       title: page.title || '本地小说',
       pageTitle: getPanelTitle(page),
-      backAvailable: Boolean(page.backAvailable),
-      forwardAvailable: Boolean(page.forwardAvailable),
-      history,
-      searchHistory,
-      body: renderLocalCatalogBody(page)
-    });
+      bodyHtml: renderLocalCatalogBody(page)
+    };
   }
 
   if (page.kind === 'local-chapter') {
-    return renderShell(webview, {
+    return {
+      ...base,
       kind: 'local-chapter',
       url: '',
       value: '',
+      address: '',
       title: page.title || '本地阅读',
       pageTitle: getPanelTitle(page),
-      backAvailable: Boolean(page.backAvailable),
-      forwardAvailable: Boolean(page.forwardAvailable),
-      history,
-      searchHistory,
-      body: renderLocalChapterBody(page)
-    });
+      bodyHtml: renderLocalChapterBody(page)
+    };
   }
 
   if (page.kind === 'list') {
-    return renderShell(webview, {
+    return {
+      ...base,
       kind: 'list',
       url: page.url,
       value: page.value || page.url,
+      address: '',
       title: page.title || '列表',
       pageTitle: getPanelTitle(page),
-      backAvailable: Boolean(page.backAvailable),
-      forwardAvailable: Boolean(page.forwardAvailable),
-      history,
-      searchHistory,
-      body: renderListBody(page)
-    });
+      bodyHtml: renderListBody(page)
+    };
   }
 
   if (page.kind === 'catalog-unavailable') {
-    return renderShell(webview, {
+    return {
+      ...base,
       kind: 'catalog-unavailable',
       url: '',
       value: page.title || '暂无目录',
+      address: '',
       title: '暂无目录',
       pageTitle: getPanelTitle(page),
-      backAvailable: Boolean(page.backAvailable),
-      forwardAvailable: Boolean(page.forwardAvailable),
-      history,
-      searchHistory,
-      body: renderCatalogUnavailableBody(page)
-    });
+      bodyHtml: renderCatalogUnavailableBody(page)
+    };
   }
 
+  if (page.kind === 'chapter') {
+    return {
+      ...base,
+      kind: 'chapter',
+      url: page.url,
+      value: page.value || page.url,
+      address: '',
+      title: page.title || '阅读',
+      pageTitle: getPanelTitle(page),
+      bodyHtml: renderChapterBodyWithToc(page)
+    };
+  }
+
+  if (page.kind === 'home') {
+    return {
+      ...base,
+      kind: 'home',
+      url: page.url || '',
+      value: '',
+      address: '',
+      title: '小小小说',
+      pageTitle: '小小小说',
+      bodyHtml: `<div class="status">${escapeHtml(
+        page.message || '在上方输入书名或地址，然后按回车读取。'
+      )}</div>`
+    };
+  }
+
+  const isError = page.kind === 'error';
+  return {
+    ...base,
+    kind: isError ? 'error' : 'loading',
+    url: page.url || '',
+    value: page.value || page.url || '',
+    address: page.mode === 'title' ? page.value || '' : '',
+    mode: page.mode || 'url',
+    title: page.title || (isError ? '读取失败' : '正在加载'),
+    pageTitle: page.pageTitle || getPanelTitle(page),
+    bodyHtml: `<div class="status${isError ? ' error' : ''}">${escapeHtml(
+      page.message || (isError ? '读取失败。' : '正在读取页面内容。')
+    )}</div>`
+  };
+}
+
+function createWebviewState(page, presentation) {
+  return {
+    kind: presentation.kind,
+    value: isLikelyUrl(presentation.address) ? '' : presentation.address,
+    mode: presentation.mode || (presentation.kind === 'search' ? 'title' : 'url'),
+    title: presentation.title,
+    canGoBack: presentation.backAvailable,
+    canGoForward: presentation.forwardAvailable,
+    audiobookContext: getAudiobookContext(page)
+  };
+}
+
+function renderPageUpdate(pageInput, history = [], searchHistory = []) {
+  const page = pageInput || {
+    kind: 'error',
+    url: '',
+    title: '读取失败',
+    message: '页面内容为空。'
+  };
+  const presentation = getPagePresentation(page, history);
+  const refreshEnabled =
+    Boolean(presentation.url) ||
+    presentation.kind === 'search' ||
+    presentation.kind === 'history' ||
+    presentation.kind === 'local-list' ||
+    presentation.kind === 'local-chapter' ||
+    presentation.mode === 'title';
+  return {
+    state: createWebviewState(page, presentation),
+    searchSuggestionsHtml: renderSearchSuggestions(searchHistory),
+    page: {
+      kind: presentation.kind,
+      title: presentation.pageTitle,
+      backDisabled: !presentation.backAvailable,
+      forwardDisabled: !presentation.forwardAvailable,
+      refreshDisabled: !refreshEnabled,
+      loading: presentation.kind === 'loading',
+      bodyHtml: presentation.bodyHtml
+    }
+  };
+}
+
+function renderPageHtml(webview, page, history = [], searchHistory = []) {
+  const sourcePage = page || {};
+  const presentation = getPagePresentation(sourcePage, history);
   return renderShell(webview, {
-    kind: 'chapter',
-    url: page.url,
-    value: page.value || page.url,
-    title: page.title || '阅读',
-    pageTitle: getPanelTitle(page),
-    backAvailable: Boolean(page.backAvailable),
-    forwardAvailable: Boolean(page.forwardAvailable),
-    prevUrl: page.prevUrl || '',
-    nextUrl: page.nextUrl || '',
-    content: page.content || '',
+    ...presentation,
+    state: createWebviewState(sourcePage, presentation),
     history,
-    searchHistory,
-    body: renderChapterBodyWithToc(page)
+    searchHistory
   });
 }
 
@@ -319,8 +453,8 @@ function renderHistoryPage(
   );
 }
 
-function renderHistoryPageBody(history) {
-  const readItems = Array.isArray(history) ? history.slice(0, 20) : [];
+function renderHistoryPageBody(history, accountLoggedIn = false) {
+  const readItems = Array.isArray(history) ? history.slice(0, 40) : [];
   const readButtons = readItems
     .map((item) => {
       const url = typeof item === 'string' ? item : item.url || '';
@@ -328,11 +462,22 @@ function renderHistoryPageBody(history) {
       if (!url) {
         return '';
       }
+      const source =
+        typeof item === 'object' && ['cloud', 'conflict', 'synced'].includes(item.source)
+          ? item.source
+          : 'local';
+      const sourceLabel = {
+        local: '本机',
+        cloud: '云端',
+        conflict: '版本不一致',
+        synced: '已同步'
+      }[source];
       return `
         <div class="history-page-row">
           <input class="history-select-input" type="checkbox" data-history-select value="${escapeAttribute(url)}" aria-label="选择这条阅读历史">
           <button class="history-page-link" type="button" data-open-url="${escapeAttribute(url)}" data-book-title="${escapeAttribute(item.bookTitle || '')}">
             <span class="history-title">${escapeHtml(title)}</span>
+            <span class="history-source history-source-${source}">${sourceLabel}</span>
           </button>
         </div>`;
     })
@@ -342,7 +487,10 @@ function renderHistoryPageBody(history) {
     <section class="history-view">
       <div class="history-section-head">
         <h2>阅读历史</h2>
-        ${readItems.length ? '<button class="history-manage-toggle" type="button" data-toggle-history-management>管理</button>' : ''}
+        <div class="history-head-actions">
+          <button class="history-sync-button" type="button" data-sync-history>${accountLoggedIn ? '同步数据到云端' : '登录后同步'}</button>
+          ${readItems.length ? '<button class="history-manage-toggle" type="button" data-toggle-history-management>管理</button>' : ''}
+        </div>
       </div>
       ${
         readItems.length
@@ -350,11 +498,59 @@ function renderHistoryPageBody(history) {
         <div class="history-manage-actions" hidden>
           <button class="history-manage-button" type="button" data-select-all-history>全选</button>
           <button class="history-manage-button" type="button" data-delete-selected-history>删除选中</button>
-          <button class="history-manage-button danger" type="button" data-clear-reading-history>全部删除</button>
+          <button class="history-manage-button danger" type="button" data-clear-reading-history>清空历史</button>
         </div>`
           : ''
       }
       ${readItems.length ? readButtons : '<div class="history-empty">暂无阅读历史</div>'}
+    </section>`;
+}
+
+function renderAccountPageBody(page) {
+  const account = page?.account || { loggedIn: false };
+  const message = String(page?.message || '').trim();
+  if (account.loggedIn) {
+    return `
+      <section class="account-view">
+        <div class="account-card">
+          <h1>${escapeHtml(account.username || '')}</h1>
+          <dl class="account-details">
+            <div>
+              <dt>听书权限</dt>
+              <dd>${escapeHtml(account.audiobookLabel || '未开通')}</dd>
+            </div>
+          </dl>
+          ${message ? `<div class="account-notice">${escapeHtml(message)}</div>` : ''}
+          <button class="button account-logout" type="button" data-logout-account>退出登录</button>
+          <p class="account-note">退出后，本机已有数据不会删除；后续产生的阅读和听书时长会重新归到设备。</p>
+        </div>
+      </section>`;
+  }
+
+  const username = String(page?.lastUsername || page?.username || '').trim();
+  return `
+    <section class="account-view">
+      <div class="account-card">
+        <div class="account-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-7 8a7 7 0 0 1 14 0"></path></svg>
+        </div>
+        <h1>登录小小小说</h1>
+        <p class="account-lead">登录后即可使用听书。登录后新产生的历史记录自动保存到当前账号。</p>
+        ${message ? `<div class="account-notice">${escapeHtml(message)}</div>` : ''}
+        <form class="account-form" id="loginForm">
+          <label class="account-field">
+            <span>账号</span>
+            <input id="loginUsername" name="username" type="text" autocomplete="username" minlength="3" maxlength="24" value="${escapeAttribute(username)}" placeholder="3-24 位中文、字母、数字或下划线" required>
+          </label>
+          <label class="account-field">
+            <span>密码</span>
+            <input id="loginPassword" name="password" type="password" autocomplete="current-password" minlength="8" maxlength="72" placeholder="8-72 位密码" required>
+          </label>
+          <div class="account-form-status" id="loginStatus" role="status"></div>
+          <button class="account-primary" id="loginSubmit" type="submit">登录 / 注册</button>
+        </form>
+        <p class="account-note">登录不会清空、覆盖或自动合并登录前已有的本机记录。需要合并时，请在历史页主动同步。</p>
+      </div>
     </section>`;
 }
 
@@ -581,11 +777,18 @@ function renderTocList(items, currentUrl, bookTitle) {
 }
 
 function renderChapterBodyWithToc(page) {
+  const canListen =
+    Boolean(String(page.content || '').trim()) &&
+    !page.contentUnavailable &&
+    Boolean(String(page.url || '').trim());
   return `
     <article class="chapter-view">
       <div class="chapter-title-row">
         <h1>${escapeHtml(getDisplayTitle(page.title, '阅读'))}</h1>
-        <button class="button chapter-shelf-button" type="button" data-add-bookshelf ${page.isInBookshelf ? 'disabled' : ''}>${page.isInBookshelf ? '已在书架' : '加入书架'}</button>
+        <div class="chapter-actions">
+          ${canListen ? '<button class="button audiobook-start-button" type="button" data-start-audiobook>听书</button>' : ''}
+          <button class="button chapter-shelf-button" type="button" data-add-bookshelf ${page.isInBookshelf ? 'disabled' : ''}>${page.isInBookshelf ? '已在书架' : '加入书架'}</button>
+        </div>
       </div>
       ${renderChapterNavigation(page, 'top')}
       <div class="content">${renderChapterContent(page)}</div>
@@ -601,9 +804,21 @@ function renderChapterContent(page) {
     )}</p>`;
   }
 
-  return String(page.content || '')
+  const paragraphs = String(page.content || '')
+    .replace(/\r/g, '')
     .split(/\n{2,}/)
-    .map((line) => `<p>${escapeHtml(line).replace(/\n/g, '<br>')}</p>`)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+  let offset = 0;
+  return paragraphs
+    .map((paragraph, index) => {
+      const paragraphOffset = offset;
+      offset += paragraph.length + (index < paragraphs.length - 1 ? 2 : 0);
+      return `<p data-content-offset="${paragraphOffset}">${escapeHtml(paragraph).replace(
+        /\n/g,
+        '<br>'
+      )}</p>`;
+    })
     .join('');
 }
 
@@ -627,30 +842,62 @@ function renderChapterNavigation(page, position) {
     </nav>`;
 }
 
+function renderAudiobookPlayer() {
+  return `
+    <section class="audiobook-player" id="audiobookPlayer" aria-label="听书播放器" hidden>
+      <div class="audiobook-player-head">
+        <div class="audiobook-meta">
+          <span class="audiobook-kicker">听书</span>
+          <strong id="audiobookChapter">尚未选择章节</strong>
+          <span class="audiobook-status" id="audiobookStatus" role="status">等待播放</span>
+        </div>
+        <button class="button audiobook-stop" id="audiobookStop" type="button">停止</button>
+      </div>
+      <div class="audiobook-controls">
+        <button class="button audiobook-toggle" id="audiobookToggle" type="button">播放</button>
+        <div class="audiobook-progress-group">
+          <progress id="audiobookProgress" max="100" value="0" aria-label="当前片段播放进度"></progress>
+          <span class="audiobook-time" id="audiobookTime">00:00 / 00:00</span>
+        </div>
+        <label class="audiobook-option">
+          <span>语速</span>
+          <select id="audiobookRate">
+            <option value="0.5">0.5x</option>
+            <option value="0.75">0.75x</option>
+            <option value="1" selected>1.0x</option>
+            <option value="1.25">1.25x</option>
+            <option value="1.5">1.5x</option>
+            <option value="1.75">1.75x</option>
+            <option value="2">2.0x</option>
+          </select>
+        </label>
+        <label class="audiobook-option audiobook-voice-option">
+          <span>音色</span>
+          <select id="audiobookVoice" aria-label="听书音色">
+            <option value="">打开章节后加载</option>
+          </select>
+        </label>
+        <button class="button audiobook-retry" id="audiobookRetry" type="button" hidden>重试</button>
+      </div>
+      <audio id="audiobookAudio" preload="metadata"></audio>
+    </section>`;
+}
+
 function renderShell(webview, page) {
   const nonce = createNonce();
   const searchHistory = Array.isArray(page.searchHistory) ? page.searchHistory : [];
-  const addressValue =
-    page.kind === 'search' || page.mode === 'title' ? page.value || page.query || '' : '';
-  const safeState = escapeScriptJson({
-    kind: page.kind,
-    value: isLikelyUrl(addressValue) ? '' : addressValue,
-    mode: page.mode || (page.kind === 'search' ? 'title' : 'url'),
-    title: page.title,
-    canGoBack: Boolean(page.backAvailable),
-    canGoForward: Boolean(page.forwardAvailable)
-  });
+  const safeState = escapeScriptJson(page.state);
   const pageTitle = escapeHtml(page.pageTitle || getPanelTitle(page));
   const bodyClass = page.kind ? `page-${page.kind}` : 'page';
   const backDisabled = page.backAvailable ? '' : 'disabled';
   const forwardDisabled = page.forwardAvailable ? '' : 'disabled';
   const refreshDisabled =
     page.url ||
-    page.mode === 'title' ||
     page.kind === 'search' ||
     page.kind === 'history' ||
     page.kind === 'local-list' ||
-    page.kind === 'local-chapter'
+    page.kind === 'local-chapter' ||
+    page.mode === 'title'
       ? ''
       : 'disabled';
   const refreshAction = `
@@ -660,17 +907,14 @@ function renderShell(webview, page) {
           <path d="M21 3v6h-6"></path>
         </svg>
       </button>`;
-  const loadingProgress =
-    page.kind === 'loading'
-      ? '<div class="loading-progress" role="progressbar" aria-label="加载中" aria-valuemin="0" aria-valuemax="100" aria-valuenow="3"><div class="loading-progress-bar"></div></div>'
-      : '';
+  const loadingProgress = `<div class="loading-progress" role="progressbar" aria-label="加载中" aria-valuemin="0" aria-valuemax="100" aria-valuenow="3"${page.kind === 'loading' ? '' : ' hidden'}><div class="loading-progress-bar"></div></div>`;
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; media-src https://xiaoxiaoshuo.top; connect-src https://xiaoxiaoshuo.top;">
   <title>${pageTitle}</title>
   <style>${WEBVIEW_STYLES}</style>
 </head>
@@ -693,12 +937,20 @@ function renderShell(webview, page) {
       ${refreshAction}
       <button class="button" id="historyToggle" type="button" title="历史记录" aria-expanded="false">历史</button>
       <button class="button" id="bookshelfToggle" type="button" title="我的书架" aria-expanded="false">书架</button>
+      <button class="button icon-button account-button" id="accountToggle" type="button" title="登录账号" aria-label="登录账号">
+        <svg class="toolbar-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <circle cx="12" cy="8" r="4"></circle>
+          <path d="M4 21a8 8 0 0 1 16 0"></path>
+        </svg>
+        <span class="account-status-dot" aria-hidden="true"></span>
+      </button>
     </form>
-    ${renderSearchSuggestions(searchHistory)}
+    <div id="searchSuggestionsHost">${renderSearchSuggestions(searchHistory)}</div>
     ${loadingProgress}
     <main class="reader-shell">
-      ${page.body}
+      ${page.bodyHtml}
     </main>
+    ${renderAudiobookPlayer()}
   </div>
   <div class="toast" id="toast" role="status"></div>
   ${renderClientScript(nonce, safeState)}
@@ -713,7 +965,9 @@ module.exports = {
   renderHomeHtml,
   renderLoadingHtml,
   renderPageHtml,
+  renderPageUpdate,
   renderSearchBody,
+  renderSearchSuggestions,
   renderSearchErrorHtml,
   renderSearchLoadingHtml
 };

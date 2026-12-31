@@ -1,4 +1,9 @@
 const MAX_NAVIGATION_ITEMS = 30;
+const EXCLUDED_PAGE_KINDS = new Set(['history', 'bookshelf', 'account', 'login']);
+
+function isExcludedPage(page) {
+  return EXCLUDED_PAGE_KINDS.has(page?.kind);
+}
 
 class NavigationStore {
   constructor() {
@@ -15,7 +20,7 @@ class NavigationStore {
   }
 
   pushCurrent(page) {
-    if (page && ['history', 'bookshelf'].includes(page.kind)) {
+    if (isExcludedPage(page)) {
       this.forwardStack = [];
       return;
     }
@@ -23,6 +28,12 @@ class NavigationStore {
   }
 
   pushBack(page, clearForward) {
+    if (isExcludedPage(page)) {
+      if (clearForward) {
+        this.forwardStack = [];
+      }
+      return;
+    }
     this.backStack.push(page);
     if (this.backStack.length > MAX_NAVIGATION_ITEMS) {
       this.backStack.shift();
@@ -33,7 +44,7 @@ class NavigationStore {
   }
 
   pushForward(page) {
-    if (!page || ['history', 'bookshelf'].includes(page.kind)) {
+    if (!page || isExcludedPage(page)) {
       return;
     }
     this.forwardStack.push(page);
